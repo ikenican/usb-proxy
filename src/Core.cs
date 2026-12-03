@@ -188,29 +188,29 @@ namespace UsbProxy
         public static void SaveConfig(Dictionary<string, object> config) { WriteUtf8(ConfigFile, J.Write(config)); }
 
         // --- SSH to the guest ---
-        public static List<string> SshArgs(Dictionary<string, object> config, bool scp = false)
+        public static List<string> SshArgs(Dictionary<string, object> config, bool scp = false, int connectTimeout = 4)
         {
             return new List<string> {
                 "-i", Path.Combine(Runtime, "id_ed25519"),
-                "-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
+                "-o", "BatchMode=yes", "-o", "ConnectTimeout=" + connectTimeout,
                 "-o", "StrictHostKeyChecking=accept-new",
                 "-o", "UserKnownHostsFile=runtime/known_hosts",
                 "-o", "IdentitiesOnly=yes", "-o", "LogLevel=ERROR",
                 scp ? "-P" : "-p", J.S(config, "sshPort") };
         }
-        public static List<string> SshTo(Dictionary<string, object> config, string command)
+        public static List<string> SshTo(Dictionary<string, object> config, string command, int connectTimeout = 4)
         {
-            var a = SshArgs(config); a.Add("usbproxy@127.0.0.1"); a.Add(command); return a;
+            var a = SshArgs(config, false, connectTimeout); a.Add("usbproxy@127.0.0.1"); a.Add(command); return a;
         }
         public static string Ssh(Dictionary<string, object> config, string command, int timeoutSeconds = 120)
         {
             return Run("ssh.exe", SshTo(config, command), "", timeoutSeconds);
         }
 
-        public static Dictionary<string, object> Guest(Dictionary<string, object> config, Dictionary<string, object> request, int timeoutSeconds = 120, Action poll = null)
+        public static Dictionary<string, object> Guest(Dictionary<string, object> config, Dictionary<string, object> request, int timeoutSeconds = 120, Action poll = null, int connectTimeout = 4)
         {
             string raw;
-            try { raw = Run("ssh.exe", SshTo(config, "sudo -n /usr/local/sbin/usbproxy-agent"), J.Write(request), timeoutSeconds, poll); }
+            try { raw = Run("ssh.exe", SshTo(config, "sudo -n /usr/local/sbin/usbproxy-agent", connectTimeout), J.Write(request), timeoutSeconds, poll); }
             catch (ToolException e)
             {
                 // The agent exits non-zero with a JSON error on stdout; surface just its message.

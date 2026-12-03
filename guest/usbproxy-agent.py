@@ -313,6 +313,14 @@ def rename(request):
     return {'renamed': name}
 
 
+def tune_boot(request):
+    # Provisioning is done: skip cloud-init and the network-online wait on every later boot (about 7 s).
+    # Runs just before the disk is sealed, so the sealed image keeps it.
+    Path('/etc/cloud/cloud-init.disabled').touch()
+    subprocess.run(['systemctl', 'disable', 'systemd-networkd-wait-online.service'], capture_output=True)
+    return {'tuned': True}
+
+
 def self_update(request):
     source = Path(request['source'])
     if source.parent != INCOMING or source.is_symlink() or not source.is_file():
@@ -537,7 +545,7 @@ def dispatch(request):
         return {'ready': Path('/var/lib/usbproxy/ready').exists(),
                 'volumes': devices(), 'mounted': mounts()}
     handlers = {'copy': copy, 'transfer': transfer, 'list': listing, 'walk': walk, 'delete': delete,
-                'mkdir': make_folder, 'rename': rename, 'stream': stream, 'self-update': self_update,
+                'mkdir': make_folder, 'rename': rename, 'stream': stream, 'self-update': self_update, 'tune-boot': tune_boot,
                 'wait-volume': wait_volume, 'info': volume_info, 'format': format_volume}
     if action in handlers:
         return handlers[action](request)
