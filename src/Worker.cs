@@ -248,24 +248,51 @@ namespace UsbProxy
         // CM_LOCATE_DEVNODE_NORMAL finds only devices that are present.
         public static bool DevicePresent(string instanceId) { uint d; return CM_Locate_DevNodeW(out d, instanceId, 0) == 0; }
 
-        // A drive whose Windows device record is old is not re-enumerated when VirtualBox asks to capture it;
-        // deleting that record (only while unplugged) fixes it. Needs admin: one UAC prompt, then this exe runs
-        // elevated with --cleanup, waits up to 3 minutes for the unplug and removes just this drive's record.
-        static void StartRecordCleanup(Map device)
+        // A drive whose Windows device record is old is not re-enumerated when VirtualBox asks to capture it.
+        // Software replug: one UAC prompt, then this exe runs elevated with --cleanup, removes just this drive's
+        // record and rescans, so the drive arrives again as if plugged in and the pending filter hands it to the VM.
+        static Process StartRecordCleanup(Map device)
         {
             string serial = J.S(device, "SerialNumber").Trim();
-            if (serial == "") return;
+            if (serial == "") return null;
             string prefix = "USB\\VID_" + HexId(J.S(device, "VendorId")) + "&PID_" + HexId(J.S(device, "ProductId")) + "\\";
             string id = new[] { prefix + serial, prefix + "MSFT30" + serial }.FirstOrDefault(DevicePresent);
-            if (id == null) return;
+            if (id == null) return null;
             try
             {
-                Process.Start(new ProcessStartInfo(Core.ExePath, "--cleanup " + Core.Quote(id)) { Verb = "runas", UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden });
+                return Process.Start(new ProcessStartInfo(Core.ExePath, "--cleanup " + Core.Quote(id)) { Verb = "runas", UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden });
             }
-            catch { }   // declined UAC: replug may still work
+            catch { return null; }   // declined UAC: a physical replug still works
+        }
+        // Arms the capture-on-insert filter and replugs the drive in software. Returns its VM uuid once it is
+        // in the VM, or null (the user then replugs it by hand, which the armed filter also catches).
+        static string Replug(Map config, Map device)
+        {
+            AddPendingFilter(config, device);
+            string serial = J.S(device, "SerialNumber").Trim();
+            var helper = StartRecordCleanup(device);
+            if (helper == null) return null;
+            helper.WaitForExit(20000);
+            DateTime end = DateTime.Now.AddSeconds(15);
+            while (DateTime.Now < end)
+            {
+                var d = VmUsb(config).FirstOrDefault(x => string.Equals(J.S(x, "serial"), serial, StringComparison.OrdinalIgnoreCase));
+                if (d != null) return J.S(d, "uuid");
+                Core.Sleep(500);
+            }
+            return null;
         }
         public static void CleanupRecord(string id)
         {
+            string pnputil = Path.Combine(Environment.SystemDirectory, "pnputil.exe");
+            try
+            {
+                Core.Run(pnputil, new[] { "/remove-device", id, "/subtree" });
+                try { Core.Run(pnputil, new[] { "/scan-devices" }); } catch { }
+                return;
+            }
+            catch { }
+            // Could not remove it while plugged in (in use): remove the record once the user unplugs it.
             DateTime end = DateTime.Now.AddMinutes(3);
             while (DateTime.Now < end)
             {
@@ -337,6 +364,9 @@ namespace UsbProxy
         }
         static string State(Map config) { return J.S(Info(config), "state"); }
         static Map GuestStatus(Map config) { return Core.Guest(config, J.Obj("action", "status")); }
+        // Boot probe. VirtualBox NAT accepts the connection before sshd is up, so a short banner timeout
+        // notices readiness within about a second instead of waiting 4 s per try.
+        static bool GuestReady(Map config) { try { return J.B(Core.Guest(config, J.Obj("action", "status"), 20, null, 1), "ready"); } catch { return false; } }
 
         static long SerialLogSize() { return File.Exists(SerialLog) ? new FileInfo(SerialLog).Length : 0; }
 
@@ -347,6 +377,9 @@ namespace UsbProxy
             string raw = VBox("showvminfo", vm, "--machinereadable");
             if (!raw.Contains("uartmode1=\"file," + SerialLog.Replace("\\", "\\\\") + "\"") && !raw.Contains("uartmode1=\"file," + SerialLog + "\""))
                 VBox("modifyvm", vm, "--uart1", "0x3F8", "4", "--uart-mode1", "file", SerialLog);
+            // The BIOS waits about 2.5 s at its F12 boot-menu prompt on every boot; nobody sees this headless VM.
+            if (!raw.Contains("bootmenu=\"disabled\""))
+                VBox("modifyvm", vm, "--firmware-boot-menu", "disabled", "--firmware-logo-fade-in", "off", "--firmware-logo-fade-out", "off", "--firmware-logo-display-time", "0");
             // CPU/memory from the settings dialog. Default 1 CPU: with Hyper-V active, VirtualBox runs through NEM
             // where SMP guests intermittently stall at boot (the start action power-cycles a stalled boot once).
             int cpus = J.I(config, "vmCpus") >= 1 ? J.I(config, "vmCpus") : 1;
@@ -394,8 +427,8 @@ namespace UsbProxy
             DateTime deadline = DateTime.Now.AddSeconds(seconds);
             while (DateTime.Now < deadline)
             {
-                try { if (J.B(GuestStatus(config), "ready")) return true; } catch { }
-                Core.Sleep(3000);
+                if (GuestReady(config)) return true;
+                Core.Sleep(300);
             }
             return false;
         }
@@ -760,6 +793,9 @@ namespace UsbProxy
             string state = J.S(info, "state");
             var history = J.A(config, "bootSeconds").Select(x => Convert.ToInt32(x)).Where(x => x > 0).ToList();
             bool booted = false;
+            // The sealed image already holds this agent (and the boot tuning): nothing to check after booting it.
+            string localAgent = LocalAgentHash();
+            bool sealedFresh = J.S(config, "sealedAgent") == localAgent;
             // Windows restarted/crashed under a running VM: VirtualBox leaves it "saved" or "aborted".
             // The disk resets to the clean image on every boot, so the saved memory is worthless: discard and cold-boot.
             if (state == "saved") { VBox("discardstate", J.S(config, "vmName")); state = "poweroff"; }
@@ -772,6 +808,9 @@ namespace UsbProxy
                 RemovePendingFilters(config);            // one-shot filters do not outlive a boot; remembered drives are grabbed at boot
                 config["shutdownRequestedAt"] = null;
                 Core.SaveConfig(config);
+                // After an app update, unseal once so the new agent is baked into the image, instead of
+                // re-uploading it on every boot (the sealed disk forgets it at each start).
+                if (!sealedFresh && DiskSealed(config)) { Phase("updating"); SetDiskType(config, "normal"); }
                 StartGuestVm(config);
                 booted = true;
             }
@@ -784,9 +823,7 @@ namespace UsbProxy
             long lastSize = -1; DateTime lastGrowth = DateTime.Now;
             while (DateTime.Now < deadline)
             {
-                bool ready = false;
-                try { ready = J.B(GuestStatus(config), "ready"); } catch { }
-                if (ready)
+                if (GuestReady(config))
                 {
                     if (booted)
                     {
@@ -794,17 +831,21 @@ namespace UsbProxy
                         config["bootSeconds"] = history.Skip(Math.Max(0, history.Count - 5)).ToArray();
                         Core.SaveConfig(config);
                     }
-                    bool updated = SyncGuestAgent(config);
+                    bool fast = booted && sealedFresh;
+                    bool updated = !fast && SyncGuestAgent(config);
                     bool sealedNow = false;
-                    if (!DiskSealed(config))
+                    if (!fast && !DiskSealed(config))
                     {
-                        // First run after provisioning: freeze this clean state as the image every start resets to.
+                        // First run after provisioning (or an agent update): freeze this clean state as the image every start resets to.
                         Phase("sealing");
+                        Core.Guest(config, J.Obj("action", "tune-boot"));
                         StopGuestVm(config);
                         SetDiskType(config, "immutable");
                         StartGuestVm(config);
                         if (!WaitGuestReady(config, 300)) throw new ToolException("Linux did not start from the sealed image.");
                         SyncGuestAgent(config);
+                        config["sealedAgent"] = localAgent;
+                        Core.SaveConfig(config);
                         sealedNow = true;
                     }
                     return J.Obj("ready", true, "vmName", J.S(config, "vmName"), "retried", retried, "agentUpdated", updated, "sealed", sealedNow);
@@ -823,7 +864,7 @@ namespace UsbProxy
                     deadline = DateTime.Now.AddMinutes(6);
                     lastSize = -1; lastGrowth = DateTime.Now;
                 }
-                Core.Sleep(3000);
+                Core.Sleep(300);
             }
             throw new ToolException("Linux is not ready after eight minutes. See logs\\vm-serial.log for the boot console.");
         }
@@ -836,41 +877,40 @@ namespace UsbProxy
             if (device.Count != 1) throw new ToolException("USB device is no longer available. Refresh the list.");
             string current = J.S(device[0], "Current State");
             string replug = T("請拔下這支隨身碟再插回，就會出現在 Linux 中。");
-            if (current == "Captured")
-            {
-                // VirtualBox took the drive from Windows but never handed it to a VM (seen with USBSTOR disabled).
-                if (!Attached(config).Any(d => J.S(d, "uuid") == uuid))
-                {
-                    AddPendingFilter(config, device[0]);
-                    StartRecordCleanup(device[0]);
-                    throw new ToolException(replug);
-                }
-                throw new ToolException(T("這支隨身碟已在 Linux 中。"));
-            }
-            if (current != "Available" && current != "Busy") throw new ToolException(string.Format(T("這支隨身碟目前無法切換（狀態：{0}）。請拔下再插回後重試。"), current));
+            // "Captured" but not in this VM: VirtualBox took the drive from Windows but never handed it to a VM (seen with USBSTOR disabled).
+            if (current == "Captured" && Attached(config).Any(d => J.S(d, "uuid") == uuid)) throw new ToolException(T("這支隨身碟已在 Linux 中。"));
+            if (current != "Captured" && current != "Available" && current != "Busy") throw new ToolException(string.Format(T("這支隨身碟目前無法切換（狀態：{0}）。請拔下再插回後重試。"), current));
             var before = new List<string>();
             try { before = J.Maps(GuestStatus(config), "volumes").Select(v => J.S(v, "path")).ToList(); } catch { }
-            // The UI requires explicit selection. No wildcard filter captures keyboards or other USB devices.
-            VBox("controlvm", J.S(config, "vmName"), "usbattach", uuid);
+            // The guest needs a few seconds to enumerate the disk. It waits for the new partitions itself (one SSH
+            // call, checking every 0.2 s) and mounts a single new volume so opening it is immediate.
+            Func<Map> waitVolume = () => { try { return Core.Guest(config, J.Obj("action", "wait-volume", "before", before.ToArray(), "timeout", 20), 45); } catch { return null; } };
+            Func<Map, List<Map>> newOf = g => J.Maps(g, "volumes").Where(v => !before.Contains(J.S(v, "path"))).ToList();
+            Map guest = null;
+            var fresh = new List<Map>();
+            bool inVm = false;
+            if (current != "Captured")
+            {
+                // The UI requires explicit selection. No wildcard filter captures keyboards or other USB devices.
+                try { VBox("controlvm", J.S(config, "vmName"), "usbattach", uuid); } catch { }
+                guest = waitVolume();
+                fresh = newOf(guest);
+                inVm = fresh.Count > 0 || VBox("showvminfo", J.S(config, "vmName"), "--machinereadable").Contains(uuid);
+            }
+            if (!inVm)
+            {
+                // Capturing an already-plugged drive did not complete (unreliable on some machines, typically a drive
+                // new to this PC), but capture at insertion works: replug it in software, or ask the user to.
+                string arrived = Replug(config, device[0]);
+                if (arrived == null) throw new ToolException(replug);
+                uuid = arrived;
+                guest = waitVolume();
+                fresh = newOf(guest);
+            }
+            if (guest == null) guest = GuestStatus(config);
             var list = Attached(config);
             list.Add(J.Obj("uuid", uuid, "name", J.S(request, "name"), "serial", J.S(device[0], "SerialNumber").Trim()));
             SetAttached(config, list);
-            // The guest needs a few seconds to enumerate the disk. It waits for the new partitions itself (one SSH
-            // call, checking every 0.2 s) and mounts a single new volume so opening it is immediate.
-            Map guest = null;
-            try { guest = Core.Guest(config, J.Obj("action", "wait-volume", "before", before.ToArray(), "timeout", 20), 45); } catch { }
-            Func<Map, List<Map>> newOf = g => J.Maps(g, "volumes").Where(v => !before.Contains(J.S(v, "path"))).ToList();
-            var fresh = newOf(guest);
-            if (guest == null) guest = GuestStatus(config);
-            if (fresh.Count == 0 && !VBox("showvminfo", J.S(config, "vmName"), "--machinereadable").Contains(uuid))
-            {
-                // Capturing an already-plugged drive did not complete (unreliable on some machines), but capture
-                // at insertion works: arm a filter for this drive and let the user replug it.
-                SetAttached(config, Attached(config).Where(d => J.S(d, "uuid") != uuid).ToList());
-                AddPendingFilter(config, device[0]);
-                StartRecordCleanup(device[0]);
-                throw new ToolException(replug);
-            }
             if (J.Get(request, "remember") == null || J.B(request, "remember"))
                 try { Remember(config, J.S(device[0], "VendorId"), J.S(device[0], "ProductId"), J.S(device[0], "SerialNumber").Trim(), J.S(request, "name")); } catch { }
             // Remember the serial Linux reports, which can differ in format from VirtualBox's.

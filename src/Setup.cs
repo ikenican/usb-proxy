@@ -171,6 +171,7 @@ namespace UsbProxy
         static void PrepareVm()
         {
             if (File.Exists(Core.ConfigFile)) { Core.VBox("showvminfo", J.S(Core.ReadConfig(), "vmName"), "--machinereadable"); return; }
+            if (RecoverConfig()) return;
             var lines = File.ReadAllLines(Downloads("debian-SHA512SUMS")).Where(l => Regex.IsMatch(l, "\\s\\*?debian-13-generic-amd64\\.raw$")).ToList();
             if (lines.Count != 1) throw new ToolException("Cannot identify Debian image checksum.");
             string expected = Regex.Split(lines[0], "\\s+")[0];
@@ -210,6 +211,28 @@ namespace UsbProxy
             Core.VBox("storagectl", name, "--name", "SATA", "--add", "sata", "--controller", "IntelAhci", "--portcount", "2");
             Core.VBox("storageattach", name, "--storagectl", "SATA", "--port", "0", "--device", "0", "--type", "hdd", "--medium", vdi);
             Core.VBox("storageattach", name, "--storagectl", "SATA", "--port", "1", "--device", "0", "--type", "dvddrive", "--medium", iso);
+        }
+
+        // config.json was lost but the VM survived in runtime\machines: rebuild the config from its .vbox
+        // instead of a fresh install, which would fail on the existing usbproxy.vdi (VERR_ALREADY_EXISTS).
+        // A moved folder is then fixed by Worker.RepairVmLocation, since "disk" keeps the .vbox's path.
+        static bool RecoverConfig()
+        {
+            string machines = Path.Combine(Core.Runtime, "machines");
+            if (!Directory.Exists(machines) || !File.Exists(Path.Combine(Core.Runtime, "usbproxy.vdi"))) return false;
+            foreach (string dir in Directory.GetDirectories(machines, "USBProxy-*"))
+            {
+                string name = Path.GetFileName(dir), vbox = Path.Combine(dir, name + ".vbox");
+                if (!File.Exists(vbox)) continue;
+                string text = File.ReadAllText(vbox);
+                var port = Regex.Match(text, "<Forwarding name=\"ssh\"[^>]*hostport=\"(\\d+)\"");
+                var disk = Regex.Match(text, "<HardDisk [^>]*location=\"([^\"]*usbproxy\\.vdi)\"", RegexOptions.IgnoreCase);
+                if (!port.Success || !disk.Success) continue;
+                Core.SaveConfig(J.Obj("vmName", name, "sshPort", int.Parse(port.Groups[1].Value),
+                    "created", File.GetCreationTime(vbox).ToString("o"), "disk", disk.Groups[1].Value.Replace('/', '\\')));
+                return true;
+            }
+            return false;
         }
 
         // cloud-init seed ISO: the SSH key, the guest agent and the bundled offline packages.
